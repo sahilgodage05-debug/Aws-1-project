@@ -1,10 +1,10 @@
-# HelixVault — AWS S3-Inspired Deduplicating Object Storage
+# HelixVault Bharat — Low-Bandwidth Deduplicating Cloud Storage
 
-> **Department of Information Technology, Vishwakarma Institute of Technology (VIT), Pune**  
-> **Course:** Data Structures Course Project (MSE Review)  
-> **Group 14:** Kunal Honde (62), Sahil Godage (54), Aditya Gavane (48), Shivam Gunjal (57), Aditi Ghule (51)  
-> 
-> A high-performance, S3-inspired hybrid cloud object storage backend in pure C (C11) featuring Content-Defined Chunking (FastCDC), SHA-256 cryptographic addressing, N-ary Directory Hierarchy Trees (Trie DSA), Reference-Counted Garbage Collection, and Real AWS S3 Cloud Synchronization.
+> **Live AWS EC2 Prototype:** `http://16.179.191.81:8080`  
+> **GitHub Repository:** `https://github.com/sahilgodage05-debug/Aws-1-project`  
+> **Techfest, IIT Bombay × AWS — Campus to Cloud Hackathon 2026**
+>
+> A **Zero-Waste Digital Vault** for Indian Colleges, Gram Panchayats & Public Clinics. Built with a pure **C11 Content-Defined Chunking (FastCDC + SHA-256)** engine, **N-ary Directory Trees**, **RefCount Garbage Collection**, and **AWS Cloud Integration (EC2, S3, IAM Role, CloudWatch)** — saving **50–60% bandwidth & AWS S3 costs (₹ INR)**.
 
 ---
 
