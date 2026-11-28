@@ -26,7 +26,7 @@ def load_config():
         "aws_access_key_id": os.getenv("AWS_ACCESS_KEY_ID", ""),
         "aws_secret_access_key": os.getenv("AWS_SECRET_ACCESS_KEY", ""),
         "aws_session_token": os.getenv("AWS_SESSION_TOKEN", ""),
-        "region_name": os.getenv("AWS_DEFAULT_REGION", "us-east-1"),
+        "region_name": os.getenv("AWS_DEFAULT_REGION", "ap-south-1"),
         "s3_bucket_name": os.getenv("AWS_S3_BUCKET_NAME", "")
     }
 
@@ -161,6 +161,46 @@ def create_bucket(config, bucket_name):
         return False
 
 
+def publish_cloudwatch_metrics(config, uploaded_chunks, total_chunk_bytes, total_manifests):
+    """Publish deduplication & sync metrics to AWS CloudWatch (non-fatal if IAM lacks permission)."""
+    try:
+        kwargs = {"region_name": config.get("region_name") or "ap-south-1"}
+        if config.get("aws_access_key_id") and config.get("aws_secret_access_key"):
+            kwargs["aws_access_key_id"] = config["aws_access_key_id"]
+            kwargs["aws_secret_access_key"] = config["aws_secret_access_key"]
+        if config.get("aws_session_token"):
+            kwargs["aws_session_token"] = config["aws_session_token"]
+
+        cw = boto3.client("cloudwatch", **kwargs)
+        bucket_dim = config.get("s3_bucket_name") or "helixvault-default"
+        cw.put_metric_data(
+            Namespace="HelixVault/BharatStorage",
+            MetricData=[
+                {
+                    "MetricName": "UniqueChunksUploaded",
+                    "Dimensions": [{"Name": "S3Bucket", "Value": bucket_dim}],
+                    "Value": float(uploaded_chunks),
+                    "Unit": "Count",
+                },
+                {
+                    "MetricName": "PhysicalPoolBytes",
+                    "Dimensions": [{"Name": "S3Bucket", "Value": bucket_dim}],
+                    "Value": float(total_chunk_bytes),
+                    "Unit": "Bytes",
+                },
+                {
+                    "MetricName": "LogicalManifestsSynced",
+                    "Dimensions": [{"Name": "S3Bucket", "Value": bucket_dim}],
+                    "Value": float(total_manifests),
+                    "Unit": "Count",
+                },
+            ],
+        )
+        print(" [CloudWatch] Custom metrics published to HelixVault/BharatStorage [OK]")
+    except Exception as e:
+        print(f" [CloudWatch] Skipped metric publish ({e})")
+
+
 def sync_to_aws(config=None, filter_local_bucket=None):
     """
     Scans storage_root/chunks and storage_root/buckets and uploads
@@ -259,6 +299,7 @@ def sync_to_aws(config=None, filter_local_bucket=None):
     print(f" Total Logical Files Managed  : {total_manifests}")
     print(f" Real Cloud Impact            : Only unique deduplicated blocks are stored")
     print(f"                                on AWS S3, reducing cloud costs!")
+    publish_cloudwatch_metrics(config, uploaded_chunks, total_chunk_bytes, total_manifests)
     print("=================================================================\n")
     return True
 

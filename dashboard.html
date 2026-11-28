@@ -3,7 +3,7 @@
 <head>
   <meta charset="UTF-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1.0" />
-  <title>HelixVault — S3-Inspired Deduplicating Cloud Storage</title>
+  <title>HelixVault Bharat — Low-Bandwidth Deduplicating Cloud Vault</title>
   <link rel="preconnect" href="https://fonts.googleapis.com" />
   <link href="https://fonts.googleapis.com/css2?family=Inter:wght@400;500;600;700;800&family=JetBrains+Mono:wght@400;500;600&display=swap" rel="stylesheet" />
   <style>
@@ -667,8 +667,8 @@
     <!-- PAGE HEADER -->
     <div class="page-title-row">
       <div>
-        <h1>HelixVault Hybrid Object Storage</h1>
-        <p>Live C11 Content-Based Deduplication (FastCDC + SHA-256) &bull; N-ary Directory Trie &bull; Real Amazon S3 Cloud Sync</p>
+        <h1>HelixVault Bharat &mdash; Zero-Waste Digital Vault</h1>
+        <p>Low-Bandwidth Edge Deduplication (FastCDC + SHA-256) for Indian Colleges, Gram Panchayats &amp; Public Clinics &bull; AWS S3 + CloudWatch</p>
       </div>
     </div>
 
@@ -687,14 +687,15 @@
       </div>
 
       <div class="kpi-card kpi-green">
-        <div class="kpi-label">Storage Space Saved</div>
+        <div class="kpi-label">Bandwidth &amp; Space Saved</div>
         <div class="kpi-value" id="kpiSaved">--</div>
-        <div class="kpi-sub">Duplicate blocks eliminated by FastCDC</div>
+        <div class="kpi-sub">Duplicate blocks eliminated before AWS upload</div>
       </div>
 
       <div class="kpi-card kpi-orange">
-        <div class="kpi-label">AWS S3 Bill Reduction</div>
+        <div class="kpi-label">AWS S3 Cost Saved (&#x20B9; INR)</div>
         <div class="kpi-value" id="kpiRatio">0.00%</div>
+        <div class="kpi-sub" id="kpiInrSub">&#x20B9;0 saved now &bull; ~&#x20B9;0/TB est. savings</div>
         <div class="progress-bar">
           <div class="progress-fill" id="kpiProgressBar"></div>
         </div>
@@ -720,8 +721,13 @@
 
           <div class="form-group">
             <label for="objectKeyInput">Object Key (Folder / File Name in Trie)</label>
-            <input type="text" id="objectKeyInput" placeholder="e.g. Viva/notes.pdf or Backup/notes_copy.pdf" value="Viva/report.txt" />
-            <div class="field-hint">Tip: Upload the same file again under a different folder/name to see instant deduplication!</div>
+            <input type="text" id="objectKeyInput" placeholder="e.g. GramPanchayat/LandRecords/2026.pdf or Clinic/Reports/scan.pdf" value="GramPanchayat/LandRecords/report.txt" />
+            <div class="field-hint">
+              Bharat Presets:
+              <a href="#" onclick="document.getElementById('objectKeyInput').value='GramPanchayat/LandRecords/2026.pdf';return false;">Gram Panchayat</a> &bull;
+              <a href="#" onclick="document.getElementById('objectKeyInput').value='College/Assignments/submission.pdf';return false;">College</a> &bull;
+              <a href="#" onclick="document.getElementById('objectKeyInput').value='Clinic/PatientReports/scan.pdf';return false;">Public Clinic</a>
+            </div>
           </div>
 
           <div class="dropzone" id="dropzone" onclick="document.getElementById('fileInput').click()">
@@ -877,11 +883,13 @@
       document.getElementById('kpiChunks').textContent = `${d.unique_chunks} unique SHA-256 chunks on disk`;
       document.getElementById('kpiSaved').textContent = d.saved_size_str;
       document.getElementById('kpiRatio').textContent = d.dedup_ratio.toFixed(2) + '%';
+      document.getElementById('kpiInrSub').textContent = `\u20B9${(d.saved_inr || 0).toFixed(2)} saved now \u2022 ~\u20B9${Math.round(d.projected_1tb_inr || 0).toLocaleString('en-IN')}/TB est.`;
       document.getElementById('kpiProgressBar').style.width = Math.min(100, d.dedup_ratio) + '%';
 
       document.getElementById('awsSearchBucket').textContent = `s3://${d.aws_bucket}`;
       document.getElementById('breadcrumbBucket').textContent = d.aws_bucket;
-      document.getElementById('awsRegionPill').textContent = `Asia Pacific (Sydney) ${d.aws_region}`;
+      const regionLabel = d.aws_region === 'ap-south-1' ? 'Asia Pacific (Mumbai)' : (d.aws_region === 'ap-southeast-2' ? 'Asia Pacific (Sydney)' : 'AWS Region');
+      document.getElementById('awsRegionPill').textContent = `${regionLabel} ${d.aws_region}`;
 
       const sel = document.getElementById('bucketSelect');
       const prev = sel.value || 'vit-demo';

@@ -6,6 +6,7 @@ and the real AWS S3 Boto3 Cloud backend (`aws_sync.py`).
 
 import os
 import re
+import sys
 import json
 import base64
 import hashlib
@@ -17,9 +18,15 @@ from http.server import HTTPServer, BaseHTTPRequestHandler
 import aws_sync
 
 ROOT_DIR = os.path.dirname(os.path.abspath(__file__))
-EXE_PATH = os.path.join(ROOT_DIR, "helixvault.exe")
+_BIN_NAME = "helixvault.exe" if os.name == "nt" else "helixvault"
+EXE_PATH = os.path.join(ROOT_DIR, _BIN_NAME)
+if not os.path.exists(EXE_PATH):
+    _ALT_PATH = os.path.join(ROOT_DIR, "helixvault" if os.name == "nt" else "helixvault.exe")
+    if os.path.exists(_ALT_PATH):
+        EXE_PATH = _ALT_PATH
 DASHBOARD_HTML = os.path.join(ROOT_DIR, "dashboard.html")
-PORT = 8080
+HOST = os.getenv("HELIX_HOST", "0.0.0.0")
+PORT = int(os.getenv("PORT", os.getenv("HELIX_PORT", "8080")))
 
 
 def run_helix(args):
@@ -45,6 +52,13 @@ def parse_stats():
         m = re.search(pattern, combined)
         return m.group(1).strip() if m else default
 
+    saved_bytes = int(extract(r"Storage Space Saved\s*:.*?\((\d+)\s*Bytes\)", "0"))
+    dedup_ratio = float(extract(r"Deduplication Ratio\s*:\s*([\d\.]+)", "0.0"))
+    # Estimated AWS Mumbai (ap-south-1) S3 + data transfer savings (~INR 9.58 / GB)
+    saved_gb = saved_bytes / (1024 ** 3)
+    saved_inr = saved_gb * 9.58
+    projected_1tb_inr = (dedup_ratio / 100.0) * 1024.0 * 9.58
+
     return {
         "total_buckets": int(extract(r"Total Buckets\s*:\s*(\d+)", "0")),
         "total_objects": int(extract(r"Total Logical Objects\s*:\s*(\d+)", "0")),
@@ -54,8 +68,10 @@ def parse_stats():
         "physical_size_str": extract(r"Physical Storage Pool Used\s*:\s*([^\(]+)", "0 B"),
         "physical_bytes": int(extract(r"Physical Storage Pool Used\s*:.*?\((\d+)\s*Bytes\)", "0")),
         "saved_size_str": extract(r"Storage Space Saved\s*:\s*([^\(]+)", "0 B"),
-        "saved_bytes": int(extract(r"Storage Space Saved\s*:.*?\((\d+)\s*Bytes\)", "0")),
-        "dedup_ratio": float(extract(r"Deduplication Ratio\s*:\s*([\d\.]+)", "0.0")),
+        "saved_bytes": saved_bytes,
+        "dedup_ratio": dedup_ratio,
+        "saved_inr": round(saved_inr, 4),
+        "projected_1tb_inr": round(projected_1tb_inr, 0),
         "raw_output": combined.strip(),
     }
 
@@ -361,7 +377,7 @@ class HelixHandler(BaseHTTPRequestHandler):
         if path == "/api/aws/sync":
             try:
                 res = subprocess.run(
-                    ["python", "aws_sync.py", "sync"],
+                    [sys.executable, "aws_sync.py", "sync"],
                     cwd=ROOT_DIR,
                     stdout=subprocess.PIPE,
                     stderr=subprocess.PIPE,
@@ -389,11 +405,11 @@ def main():
     print("  HELIXVAULT WEB DASHBOARD SERVER (C11 + REAL AWS S3 ENGINE)")
     print("  Department of IT, VIT Pune — Group 14")
     print("=" * 65)
-    print(f"  Dashboard URL : http://localhost:{PORT}")
+    print(f"  Dashboard URL : http://localhost:{PORT} (listening on {HOST}:{PORT})")
     print(f"  Backend Engine: {EXE_PATH}")
     print("  Press Ctrl+C to stop the server.")
     print("=" * 65)
-    server = HTTPServer(("127.0.0.1", PORT), HelixHandler)
+    server = HTTPServer((HOST, PORT), HelixHandler)
     try:
         server.serve_forever()
     except KeyboardInterrupt:
