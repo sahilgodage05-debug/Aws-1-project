@@ -30,6 +30,7 @@
 #  include <windows.h>
 #else
 #  include <dirent.h>
+#  include <unistd.h>
 #  define MKDIR(p)          mkdir((p), 0755)
 #  define STAT_ST           struct stat
 #  define STAT_FN           stat
