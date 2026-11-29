@@ -13,7 +13,7 @@ import hashlib
 import tempfile
 import subprocess
 import urllib.parse
-from http.server import HTTPServer, BaseHTTPRequestHandler
+from http.server import ThreadingHTTPServer, BaseHTTPRequestHandler
 
 import aws_sync
 
@@ -40,6 +40,7 @@ def run_helix(args):
         text=True,
         encoding="utf-8",
         errors="replace",
+        timeout=25,
     )
     return res.stdout, res.stderr, res.returncode
 
@@ -409,7 +410,7 @@ def main():
     print(f"  Backend Engine: {EXE_PATH}")
     print("  Press Ctrl+C to stop the server.")
     print("=" * 65)
-    server = HTTPServer((HOST, PORT), HelixHandler)
+    server = ThreadingHTTPServer((HOST, PORT), HelixHandler)
     try:
         server.serve_forever()
     except KeyboardInterrupt:
