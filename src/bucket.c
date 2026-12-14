@@ -174,6 +174,9 @@ Store *store_open(const char *root_dir, const CdcConfig *cdc_cfg) {
     s->pool = storage_pool_open(root_dir);
     if (!s->pool) goto fail;
 
+    /* Initialize tenant/organization master key provider for manifest sealing. */
+    if (helix_master_key_init(&s->master_key, root_dir) != 0) goto fail;
+
     /* CDC configuration. */
     if (cdc_cfg)
         s->cdc_cfg = *cdc_cfg;
@@ -182,6 +185,7 @@ Store *store_open(const char *root_dir, const CdcConfig *cdc_cfg) {
     return s;
 
 fail:
+    helix_secure_zero(&s->master_key, sizeof(s->master_key));
     arena_destroy(s->meta_arena);
     ht_destroy(s->bucket_cache);
     storage_pool_close(s->pool);
@@ -191,6 +195,7 @@ fail:
 
 void store_close(Store *store) {
     if (!store) return;
+    helix_secure_zero(&store->master_key, sizeof(store->master_key));
     storage_pool_close(store->pool);
     ht_destroy(store->bucket_cache);
     arena_destroy(store->meta_arena);
@@ -368,21 +373,56 @@ typedef struct PutCtx {
     int          error;       /**< Set to non-zero on first error. */
 } PutCtx;
 
-/** CDC callback: receives each chunk, writes it to the pool, updates manifest. */
+/** CDC callback: convergently encrypts each chunk, writes ciphertext to pool, updates manifest. */
 static int put_chunk_callback(const ChunkInfo *info, void *user_data) {
     PutCtx *ctx = (PutCtx *)user_data;
     if (ctx->error) return -1;
 
-    char hex[SHA256_HEX_SIZE];
-    int rc = storage_chunk_write(ctx->pool, info->data, info->size, hex);
+    size_t ct_cap = info->size + HELIX_GCM_TAG_SIZE;
+    uint8_t stack_buf[65536 + HELIX_GCM_TAG_SIZE];
+    uint8_t *ct_buf = (ct_cap <= sizeof(stack_buf)) ? stack_buf : (uint8_t *)malloc(ct_cap);
+    if (!ct_buf) {
+        ctx->error = -1;
+        return -1;
+    }
+
+    size_t  ct_size = 0;
+    char    chunk_key_hex[SHA256_HEX_SIZE];
+    char    cipher_hash[SHA256_HEX_SIZE];
+    uint8_t nonce[HELIX_GCM_NONCE_SIZE];
+
+    int rc = helix_convergent_encrypt_chunk(info->data, info->size,
+                                            ct_buf, &ct_size,
+                                            chunk_key_hex, nonce, cipher_hash);
     if (rc != 0) {
-        fprintf(stderr, "[put] Failed to write chunk at offset %llu\n",
+        fprintf(stderr, "[put] Convergent encryption failed at offset %llu\n",
                 (unsigned long long)info->offset);
+        if (ct_buf != stack_buf) free(ct_buf);
         ctx->error = rc;
         return rc;
     }
 
-    rc = manifest_add_chunk(ctx->manifest, hex, info->offset, (uint32_t)info->size);
+    char stored_hash[SHA256_HEX_SIZE];
+    rc = storage_chunk_write(ctx->pool, ct_buf, ct_size, stored_hash);
+    if (ct_buf != stack_buf) free(ct_buf);
+    if (rc != 0) {
+        fprintf(stderr, "[put] Failed to write encrypted chunk at offset %llu\n",
+                (unsigned long long)info->offset);
+        helix_secure_zero(chunk_key_hex, sizeof(chunk_key_hex));
+        helix_secure_zero(nonce, sizeof(nonce));
+        ctx->error = rc;
+        return rc;
+    }
+
+    rc = manifest_add_chunk(ctx->manifest,
+                            stored_hash,
+                            chunk_key_hex,
+                            nonce,
+                            info->offset,
+                            (uint32_t)info->size,
+                            (uint32_t)ct_size);
+    helix_secure_zero(chunk_key_hex, sizeof(chunk_key_hex));
+    helix_secure_zero(nonce, sizeof(nonce));
     if (rc != 0) {
         ctx->error = rc;
         return rc;
@@ -428,11 +468,11 @@ int object_put(Store *store, const char *bucket, const char *key,
         return ctx.error;
     }
 
-    /* Write the manifest to disk. */
+    /* Encrypt and write the manifest to disk. */
     char manifest_path[2048];
     store_manifest_path(store, bucket, key, manifest_path, sizeof(manifest_path));
 
-    int rc = manifest_write(m, manifest_path);
+    int rc = manifest_write_enc(m, manifest_path, &store->master_key);
     manifest_free(m);
 
     if (rc != 0) {
@@ -468,14 +508,14 @@ int object_put_buffer(Store *store, const char *bucket, const char *key,
     char manifest_path[2048];
     store_manifest_path(store, bucket, key, manifest_path, sizeof(manifest_path));
 
-    int rc = manifest_write(m, manifest_path);
+    int rc = manifest_write_enc(m, manifest_path, &store->master_key);
     manifest_free(m);
     if (rc == 0) storage_flush(store->pool);
     return rc;
 }
 
 /* -------------------------------------------------------------------------
- * Object GET — manifest → chunk fetch → reconstruct
+ * Object GET — decrypt manifest -> fetch cipher chunks -> GCM decrypt
  * ---------------------------------------------------------------------- */
 
 int object_get(const Store *store, const char *bucket, const char *key,
@@ -485,9 +525,9 @@ int object_get(const Store *store, const char *bucket, const char *key,
     char manifest_path[2048];
     store_manifest_path(store, bucket, key, manifest_path, sizeof(manifest_path));
 
-    Manifest *m = manifest_read(manifest_path);
+    Manifest *m = manifest_read_enc(manifest_path, &store->master_key);
     if (!m) {
-        fprintf(stderr, "[get] Manifest not found for '%s/%s'\n", bucket, key);
+        fprintf(stderr, "[get] Manifest missing or decryption failed for '%s/%s'\n", bucket, key);
         return -1;
     }
 
@@ -503,29 +543,64 @@ int object_get(const Store *store, const char *bucket, const char *key,
     for (uint64_t i = 0; i < m->header.num_chunks && rc == 0; i++) {
         const ManifestEntry *e = &m->entries[i];
 
-        uint8_t *chunk_data = NULL;
-        size_t   chunk_size = 0;
+        uint8_t *ct_data = NULL;
+        size_t   ct_size = 0;
 
-        rc = storage_chunk_read_alloc(store->pool, e->hex,
-                                       &chunk_data, &chunk_size);
+        rc = storage_chunk_read_alloc(store->pool, e->cipher_hash,
+                                       &ct_data, &ct_size);
         if (rc != 0) {
-            fprintf(stderr, "[get] Missing chunk %.16s... for '%s/%s'\n",
-                    e->hex, bucket, key);
+            fprintf(stderr, "[get] Missing encrypted chunk %.16s... for '%s/%s'\n",
+                    e->cipher_hash, bucket, key);
             break;
         }
 
-        if (fwrite(chunk_data, 1, chunk_size, out) != chunk_size) {
-            fprintf(stderr, "[get] Write error at chunk %llu\n",
+        if (ct_size != e->cipher_size || ct_size < HELIX_GCM_TAG_SIZE) {
+            fprintf(stderr, "[get] Cipher chunk size mismatch at chunk %llu\n",
                     (unsigned long long)i);
-            free(chunk_data);
+            free(ct_data);
+            rc = -2;
+            break;
+        }
+
+        uint8_t *pt_data = (uint8_t *)malloc(e->plaintext_size + 1);
+        if (!pt_data) {
+            free(ct_data);
             rc = -1;
             break;
         }
 
-        free(chunk_data);
+        size_t pt_size = 0;
+        rc = helix_convergent_decrypt_chunk(ct_data, ct_size,
+                                            e->chunk_key, e->nonce,
+                                            e->cipher_hash,
+                                            pt_data, &pt_size);
+        free(ct_data);
+        if (rc != 0 || pt_size != e->plaintext_size) {
+            fprintf(stderr, "[get] Chunk decryption/auth failed at chunk %llu (rc=%d)\n",
+                    (unsigned long long)i, rc);
+            helix_secure_zero(pt_data, e->plaintext_size);
+            free(pt_data);
+            rc = -3;
+            break;
+        }
+
+        if (pt_size > 0 && fwrite(pt_data, 1, pt_size, out) != pt_size) {
+            fprintf(stderr, "[get] Write error at chunk %llu\n",
+                    (unsigned long long)i);
+            helix_secure_zero(pt_data, pt_size);
+            free(pt_data);
+            rc = -1;
+            break;
+        }
+
+        helix_secure_zero(pt_data, pt_size);
+        free(pt_data);
     }
 
     fclose(out);
+    if (rc != 0) {
+        remove(dst_path);
+    }
     manifest_free(m);
     return rc;
 }
@@ -537,7 +612,7 @@ int object_get_buffer(const Store *store, const char *bucket, const char *key,
     char manifest_path[2048];
     store_manifest_path(store, bucket, key, manifest_path, sizeof(manifest_path));
 
-    Manifest *m = manifest_read(manifest_path);
+    Manifest *m = manifest_read_enc(manifest_path, &store->master_key);
     if (!m) return -1;
 
     size_t total = (size_t)m->header.object_size;
@@ -549,25 +624,41 @@ int object_get_buffer(const Store *store, const char *bucket, const char *key,
 
     for (uint64_t i = 0; i < m->header.num_chunks && rc == 0; i++) {
         const ManifestEntry *e = &m->entries[i];
-        uint8_t *chunk_data = NULL;
-        size_t   chunk_size = 0;
+        uint8_t *ct_data = NULL;
+        size_t   ct_size = 0;
 
-        rc = storage_chunk_read_alloc(store->pool, e->hex,
-                                       &chunk_data, &chunk_size);
+        rc = storage_chunk_read_alloc(store->pool, e->cipher_hash,
+                                       &ct_data, &ct_size);
         if (rc != 0) break;
 
-        if (offset + chunk_size > total + 1) {
-            free(chunk_data); rc = -1; break;
+        if (ct_size != e->cipher_size || ct_size < HELIX_GCM_TAG_SIZE ||
+            offset + e->plaintext_size > total) {
+            free(ct_data);
+            rc = -2;
+            break;
         }
 
-        memcpy(buf + offset, chunk_data, chunk_size);
-        offset += chunk_size;
-        free(chunk_data);
+        size_t pt_size = 0;
+        rc = helix_convergent_decrypt_chunk(ct_data, ct_size,
+                                            e->chunk_key, e->nonce,
+                                            e->cipher_hash,
+                                            buf + offset, &pt_size);
+        free(ct_data);
+        if (rc != 0 || pt_size != e->plaintext_size) {
+            rc = -3;
+            break;
+        }
+
+        offset += pt_size;
     }
 
     manifest_free(m);
 
-    if (rc != 0) { free(buf); return rc; }
+    if (rc != 0) {
+        helix_secure_zero(buf, total);
+        free(buf);
+        return rc;
+    }
 
     buf[offset] = '\0';  /* NUL-terminate for text convenience. */
     *buf_out  = buf;
@@ -585,20 +676,21 @@ int object_delete(Store *store, const char *bucket, const char *key) {
     char manifest_path[2048];
     store_manifest_path(store, bucket, key, manifest_path, sizeof(manifest_path));
 
-    Manifest *m = manifest_read(manifest_path);
+    Manifest *m = manifest_read_enc(manifest_path, &store->master_key);
     if (!m) {
-        fprintf(stderr, "[delete] Object '%s/%s' not found\n", bucket, key);
+        fprintf(stderr, "[delete] Object '%s/%s' not found or cannot decrypt manifest\n",
+                bucket, key);
         return -1;
     }
 
-    /* Decrement refcounts for every chunk referenced by this manifest.
+    /* Decrement refcounts for every encrypted chunk referenced by this manifest.
      * Chunks whose refcount hits zero are automatically GC'd inside
      * storage_chunk_decref(). */
     int rc = 0;
     for (uint64_t i = 0; i < m->header.num_chunks; i++) {
-        if (storage_chunk_decref(store->pool, m->entries[i].hex) != 0) {
+        if (storage_chunk_decref(store->pool, m->entries[i].cipher_hash) != 0) {
             fprintf(stderr, "[delete] Warning: missing chunk %.16s...\n",
-                    m->entries[i].hex);
+                    m->entries[i].cipher_hash);
             /* Continue anyway — don't leave a dangling manifest. */
         }
     }
@@ -635,7 +727,7 @@ int object_info(const Store *store, const char *bucket, const char *key,
     char manifest_path[2048];
     store_manifest_path(store, bucket, key, manifest_path, sizeof(manifest_path));
 
-    Manifest *m = manifest_read(manifest_path);
+    Manifest *m = manifest_read_enc(manifest_path, &store->master_key);
     if (!m) return -1;
 
     memset(info, 0, sizeof(*info));
@@ -654,7 +746,10 @@ int object_info(const Store *store, const char *bucket, const char *key,
  * ---------------------------------------------------------------------- */
 
 #ifdef _WIN32
-static int scan_manifests_recursive(const char *root_bucket_dir, const char *rel_sub_dir, ListResult *result) {
+static int scan_manifests_recursive(const char *root_bucket_dir,
+                                    const char *rel_sub_dir,
+                                    const HelixMasterKeyCtx *mk,
+                                    ListResult *result) {
     char search_path[2048];
     if (rel_sub_dir && strlen(rel_sub_dir) > 0) {
         snprintf(search_path, sizeof(search_path), "%s\\%s\\*", root_bucket_dir, rel_sub_dir);
@@ -678,7 +773,7 @@ static int scan_manifests_recursive(const char *root_bucket_dir, const char *rel
             } else {
                 snprintf(next_rel, sizeof(next_rel), "%s", fd.cFileName);
             }
-            scan_manifests_recursive(root_bucket_dir, next_rel, result);
+            scan_manifests_recursive(root_bucket_dir, next_rel, mk, result);
         } else {
             size_t flen = strlen(fd.cFileName);
             if (flen > elen && strcmp(fd.cFileName + flen - elen, MANIFEST_EXT) == 0) {
@@ -700,7 +795,7 @@ static int scan_manifests_recursive(const char *root_bucket_dir, const char *rel
                     snprintf(mpath, sizeof(mpath), "%s\\%s", root_bucket_dir, fd.cFileName);
                 }
 
-                Manifest *m = manifest_read(mpath);
+                Manifest *m = manifest_read_enc(mpath, mk);
                 if (!m) continue;
 
                 if (result->count >= result->capacity) {
@@ -726,7 +821,10 @@ static int scan_manifests_recursive(const char *root_bucket_dir, const char *rel
     return 0;
 }
 #else
-static int scan_manifests_recursive(const char *root_bucket_dir, const char *rel_sub_dir, ListResult *result) {
+static int scan_manifests_recursive(const char *root_bucket_dir,
+                                    const char *rel_sub_dir,
+                                    const HelixMasterKeyCtx *mk,
+                                    ListResult *result) {
     char dir_path[2048];
     if (rel_sub_dir && strlen(rel_sub_dir) > 0) {
         snprintf(dir_path, sizeof(dir_path), "%s/%s", root_bucket_dir, rel_sub_dir);
@@ -753,7 +851,7 @@ static int scan_manifests_recursive(const char *root_bucket_dir, const char *rel
             } else {
                 snprintf(next_rel, sizeof(next_rel), "%s", ent->d_name);
             }
-            scan_manifests_recursive(root_bucket_dir, next_rel, result);
+            scan_manifests_recursive(root_bucket_dir, next_rel, mk, result);
         } else {
             size_t nlen = strlen(ent->d_name);
             if (nlen > elen && strcmp(ent->d_name + nlen - elen, MANIFEST_EXT) == 0) {
@@ -768,7 +866,7 @@ static int scan_manifests_recursive(const char *root_bucket_dir, const char *rel
                     snprintf(full_key, sizeof(full_key), "%s", base_name);
                 }
 
-                Manifest *m = manifest_read(sub_full);
+                Manifest *m = manifest_read_enc(sub_full, mk);
                 if (!m) continue;
 
                 if (result->count >= result->capacity) {
@@ -808,7 +906,7 @@ int object_list(const Store *store, const char *bucket, ListResult *result) {
         return -1;
     }
 
-    return scan_manifests_recursive(bucket_dir, "", result);
+    return scan_manifests_recursive(bucket_dir, "", &store->master_key, result);
 }
 
 int bucket_tree_view(const Store *store, const char *bucket) {

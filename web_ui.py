@@ -19,6 +19,7 @@ import urllib.parse
 from http.server import ThreadingHTTPServer, BaseHTTPRequestHandler
 
 import aws_sync
+import helix_crypto
 
 ROOT_DIR = os.path.dirname(os.path.abspath(__file__))
 STORAGE_ROOT = os.getenv("HELIX_ROOT", os.path.join(ROOT_DIR, "storage_root"))
@@ -140,7 +141,33 @@ def get_version_dir(bucket, key):
 
 
 def parse_manifest_file(manifest_path):
-    """Parse binary C11 .manifest file into header dict and chunk entry list."""
+    """Parse encrypted HLXE or legacy binary .manifest file into header dict and chunk list."""
+    with open(manifest_path, "rb") as f:
+        prefix = f.read(4)
+    if prefix == b"HLXE":
+        provider = helix_crypto.get_master_key_provider(STORAGE_ROOT)
+        m = helix_crypto.decrypt_manifest_file(manifest_path, provider)
+        entries = []
+        for c in m.get("chunks", []):
+            entries.append({
+                "hex": c["cipher_hash"],
+                "chunk_key": c["chunk_key"],
+                "nonce": c["nonce"],
+                "offset": c.get("offset", 0),
+                "size": c.get("plaintext_size", 0),
+                "encrypted": True,
+            })
+        return {
+            "magic": 0x45584C48,
+            "version": m.get("version", 1),
+            "object_size": m.get("object_size", 0),
+            "num_chunks": m.get("num_chunks", len(entries)),
+            "created_at": m.get("created_at", 0),
+            "modified_at": m.get("modified_at", 0),
+            "encrypted": True,
+            "entries": entries,
+        }
+
     with open(manifest_path, "rb") as f:
         hdr_bytes = f.read(MANIFEST_HEADER_SIZE)
         if len(hdr_bytes) < MANIFEST_HEADER_SIZE:
@@ -155,7 +182,7 @@ def parse_manifest_file(manifest_path):
                 raise ValueError("Truncated manifest entry")
             raw_hex, offset, size, _ = struct.unpack(MANIFEST_ENTRY_FMT, eb)
             chunk_hex = raw_hex.split(b"\x00", 1)[0].decode("ascii")
-            entries.append({"hex": chunk_hex, "offset": offset, "size": size})
+            entries.append({"hex": chunk_hex, "offset": offset, "size": size, "encrypted": False})
     return {
         "magic": magic,
         "version": ver,
@@ -163,12 +190,13 @@ def parse_manifest_file(manifest_path):
         "num_chunks": num_chunks,
         "created_at": created_at,
         "modified_at": modified_at,
+        "encrypted": False,
         "entries": entries,
     }
 
 
 def reassemble_from_manifest(manifest_path):
-    """Reassemble original file bytes from a manifest and compute SHA-256."""
+    """Reassemble (and decrypt if HLXE) original file bytes from a manifest and compute SHA-256."""
     parsed = parse_manifest_file(manifest_path)
     out = bytearray()
     for entry in parsed["entries"]:
@@ -177,7 +205,17 @@ def reassemble_from_manifest(manifest_path):
         if not os.path.exists(cpath):
             raise FileNotFoundError(f"Missing physical chunk {h[:12]}... for version restore")
         with open(cpath, "rb") as cf:
-            out.extend(cf.read())
+            raw_blob = cf.read()
+        if entry.get("encrypted"):
+            plain = helix_crypto.decrypt_chunk(
+                raw_blob,
+                entry["chunk_key"],
+                bytes.fromhex(entry["nonce"]),
+                expected_cipher_hash=h,
+            )
+            out.extend(plain)
+        else:
+            out.extend(raw_blob)
     data = bytes(out)
     return data, hashlib.sha256(data).hexdigest()
 
@@ -342,6 +380,8 @@ class HelixHandler(BaseHTTPRequestHandler):
                 stats["buckets"] = buckets
                 stats["aws_bucket"] = config.get("s3_bucket_name", "Not Configured")
                 stats["aws_region"] = config.get("region_name", "ap-southeast-2")
+                stats["encryption_mode"] = "Zero-Knowledge Convergent AES-256-GCM"
+                stats["kms_provider"] = os.getenv("HELIX_KMS_PROVIDER", "local")
                 self.send_json({"ok": True, "data": stats})
             except Exception as e:
                 self.send_json({"ok": False, "error": str(e)}, 500)

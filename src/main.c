@@ -32,6 +32,7 @@
 #include "chunker.h"
 #include "sha256.h"
 #include "arena.h"
+#include "crypto.h"
 
 /* -------------------------------------------------------------------------
  * Helper: print a human-readable file size
@@ -123,11 +124,11 @@ static void test_cdc(void) {
     printf("  [cdc] Total chunks emitted: %zu\n", st_chunk_count);
 }
 
-static void test_roundtrip(const char *root) {
+static int test_roundtrip(const char *root) {
     printf("  [roundtrip] Full PUT/GET/DELETE test in '%s'...\n", root);
 
     Store *store = store_open(root, NULL);
-    if (!store) { printf("  [roundtrip] Failed to open store\n"); return; }
+    if (!store) { printf("  [roundtrip] Failed to open store\n"); return -1; }
 
     /* Create a bucket. */
     bucket_create(store, "test-bucket");
@@ -142,24 +143,29 @@ static void test_roundtrip(const char *root) {
     int rc = object_put_buffer(store, "test-bucket", "hello.txt",
                                (const uint8_t *)payload, strlen(payload),
                                "text/plain");
-    printf("  [roundtrip] PUT: %s\n", rc == 0 ? "OK" : "FAILED");
+    printf("  [roundtrip] PUT (AES-256-GCM): %s\n", rc == 0 ? "OK" : "FAILED");
+    if (rc != 0) { store_close(store); return -1; }
 
     /* Retrieve. */
     uint8_t *retrieved = NULL;
     size_t   retrieved_sz = 0;
     rc = object_get_buffer(store, "test-bucket", "hello.txt",
                            &retrieved, &retrieved_sz);
-    printf("  [roundtrip] GET: %s (size=%zu)\n",
+    printf("  [roundtrip] GET (AES-256-GCM): %s (size=%zu)\n",
            rc == 0 ? "OK" : "FAILED", retrieved_sz);
 
+    int match_ok = 0;
     if (rc == 0 && retrieved) {
         if (retrieved_sz == strlen(payload) &&
-            memcmp(retrieved, payload, retrieved_sz) == 0)
+            memcmp(retrieved, payload, retrieved_sz) == 0) {
             printf("  [roundtrip] Content match: PASS\n");
-        else
+            match_ok = 1;
+        } else {
             printf("  [roundtrip] Content match: FAIL\n");
+        }
         free(retrieved);
     }
+    if (!match_ok) { store_close(store); return -1; }
 
     /* Verify deduplication: upload the same content under a second key. */
     rc = object_put_buffer(store, "test-bucket", "hello-copy.txt",
@@ -187,16 +193,26 @@ static void test_roundtrip(const char *root) {
     bucket_delete(store, "test-bucket");
     store_close(store);
     printf("  [roundtrip] DONE\n");
+    return 0;
 }
 
-static void run_selftest(const char *root) {
+static int run_selftest(const char *root) {
     printf("\n=== HelixVault Self-Test ===\n\n");
     test_sha256();
     printf("\n");
+    if (helix_crypto_selftest() != 0) {
+        fprintf(stderr, "\n=== Self-Test FAILED (Crypto) ===\n\n");
+        return 1;
+    }
+    printf("\n");
     test_cdc();
     printf("\n");
-    test_roundtrip(root);
+    if (test_roundtrip(root) != 0) {
+        fprintf(stderr, "\n=== Self-Test FAILED (Roundtrip) ===\n\n");
+        return 1;
+    }
     printf("\n=== Self-Test Complete ===\n\n");
+    return 0;
 }
 
 /* -------------------------------------------------------------------------
@@ -234,14 +250,14 @@ static void cmd_lb(Store *s) {
     free(names);
 }
 
-static void cmd_put(Store *s, int argc, char **argv) {
-    if (argc < 3) { fprintf(stderr, "Usage: put <bucket> <key> <file>\n"); return; }
+static int cmd_put(Store *s, int argc, char **argv) {
+    if (argc < 3) { fprintf(stderr, "Usage: put <bucket> <key> <file>\n"); return 1; }
     if (!bucket_exists(s, argv[0])) {
         fprintf(stderr, "Bucket '%s' does not exist.\n", argv[0]);
-        return;
+        return 1;
     }
     size_t before_chunks = s->pool ? s->pool->total_chunks : 0;
-    printf("Uploading '%s' -> %s/%s ...\n", argv[2], argv[0], argv[1]);
+    printf("Uploading '%s' -> %s/%s (Zero-Knowledge AES-256-GCM) ...\n", argv[2], argv[0], argv[1]);
     clock_t t0 = clock();
     int rc = object_put(s, argv[0], argv[1], argv[2], NULL);
     double elapsed = (double)(clock() - t0) / CLOCKS_PER_SEC;
@@ -251,35 +267,42 @@ static void cmd_put(Store *s, int argc, char **argv) {
         printf("Upload OK (%.3f s)\n", elapsed);
         if (new_chunks == 0) {
             printf("-----------------------------------------------------------------\n");
-            printf(" [DEDUPLICATION DETECTED!] File content ALREADY EXISTS in pool!\n");
+            printf(" [DEDUPLICATION DETECTED!] Ciphertext chunks ALREADY EXIST in pool!\n");
             printf("  >> 0 new physical chunks written to disk!\n");
-            printf("  >> Existing chunks reused & Reference Count incremented.\n");
+            printf("  >> Existing encrypted chunks reused & Reference Count incremented.\n");
             printf("-----------------------------------------------------------------\n");
         } else {
             printf("-----------------------------------------------------------------\n");
-            printf(" [NEW DATA STORED] %zu new unique chunk(s) created on disk!\n", new_chunks);
+            printf(" [NEW DATA STORED] %zu new unique encrypted chunk(s) created on disk!\n", new_chunks);
             printf("-----------------------------------------------------------------\n");
         }
+        return 0;
     } else {
         printf("Upload FAILED (rc=%d)\n", rc);
+        return 1;
     }
 }
 
-static void cmd_get(Store *s, int argc, char **argv) {
-    if (argc < 3) { fprintf(stderr, "Usage: get <bucket> <key> <dst>\n"); return; }
+static int cmd_get(Store *s, int argc, char **argv) {
+    if (argc < 3) { fprintf(stderr, "Usage: get <bucket> <key> <dst>\n"); return 1; }
     printf("Downloading %s/%s -> '%s' ...\n", argv[0], argv[1], argv[2]);
     clock_t t0 = clock();
     int rc = object_get(s, argv[0], argv[1], argv[2]);
     double elapsed = (double)(clock() - t0) / CLOCKS_PER_SEC;
-    if (rc == 0) printf("Download OK (%.3f s)\n", elapsed);
-    else         printf("Download FAILED (rc=%d)\n", rc);
+    if (rc == 0) {
+        printf("Download OK (%.3f s, AES-256-GCM authenticated)\n", elapsed);
+        return 0;
+    } else {
+        fprintf(stderr, "Download FAILED (rc=%d)\n", rc);
+        return 1;
+    }
 }
 
-static void cmd_del(Store *s, int argc, char **argv) {
-    if (argc < 2) { fprintf(stderr, "Usage: del <bucket> <key>\n"); return; }
+static int cmd_del(Store *s, int argc, char **argv) {
+    if (argc < 2) { fprintf(stderr, "Usage: del <bucket> <key>\n"); return 1; }
     int rc = object_delete(s, argv[0], argv[1]);
-    if (rc == 0)  printf("Deleted %s/%s\n", argv[0], argv[1]);
-    else          printf("Delete FAILED (rc=%d)\n", rc);
+    if (rc == 0) { printf("Deleted %s/%s\n", argv[0], argv[1]); return 0; }
+    else         { fprintf(stderr, "Delete FAILED (rc=%d)\n", rc); return 1; }
 }
 
 static void cmd_ls(Store *s, int argc, char **argv) {
@@ -605,8 +628,7 @@ int main(int argc, char **argv) {
 
     /* selftest does not require an open store to initialise the root path. */
     if (strcmp(cmd, "selftest") == 0) {
-        run_selftest(root);
-        return 0;
+        return run_selftest(root);
     }
 
     /* Open store for all other commands. */
@@ -622,9 +644,9 @@ int main(int argc, char **argv) {
     else if (strcmp(cmd, "mb")        == 0) cmd_mb(store, argc - 2, argv + 2);
     else if (strcmp(cmd, "rb")        == 0) cmd_rb(store, argc - 2, argv + 2);
     else if (strcmp(cmd, "lb")        == 0) cmd_lb(store);
-    else if (strcmp(cmd, "put")       == 0) cmd_put(store, argc - 2, argv + 2);
-    else if (strcmp(cmd, "get")       == 0) cmd_get(store, argc - 2, argv + 2);
-    else if (strcmp(cmd, "del")       == 0) cmd_del(store, argc - 2, argv + 2);
+    else if (strcmp(cmd, "put")       == 0) rc = cmd_put(store, argc - 2, argv + 2);
+    else if (strcmp(cmd, "get")       == 0) rc = cmd_get(store, argc - 2, argv + 2);
+    else if (strcmp(cmd, "del")       == 0) rc = cmd_del(store, argc - 2, argv + 2);
     else if (strcmp(cmd, "ls")        == 0) cmd_ls(store, argc - 2, argv + 2);
     else if (strcmp(cmd, "tree")      == 0) cmd_tree(store, argc - 2, argv + 2);
     else if (strcmp(cmd, "info")      == 0) cmd_info(store, argc - 2, argv + 2);

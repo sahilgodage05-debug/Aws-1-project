@@ -764,8 +764,8 @@
       <!-- LEFT: UPLOAD PANEL -->
       <div class="card">
         <div class="card-header">
-          <div class="card-title">Upload Object (C11 Deduplication Engine)</div>
-          <span class="tag">FastCDC + SHA-256</span>
+          <div class="card-title">Upload Object (C11 Zero-Knowledge Engine)</div>
+          <span class="tag">FastCDC + AES-256-GCM</span>
         </div>
         <div class="card-body">
           <div class="form-group">
@@ -921,7 +921,7 @@
         alertBox.className = 'alert-box alert-err';
         alertBox.innerHTML = `<strong>Empty File (0 Bytes):</strong> <code>${escapeHtml(file.name)}</code> has 0 bytes of data. Please select a non-empty file!`;
       } else {
-        document.getElementById('dropzoneSub').textContent = 'Ready for C11 FastCDC chunking & SHA-256 deduplication';
+        document.getElementById('dropzoneSub').textContent = 'Ready for C11 FastCDC chunking & Zero-Knowledge AES-256-GCM encryption';
       }
 
       const keyInput = document.getElementById('objectKeyInput');
@@ -1092,7 +1092,7 @@
             alertBox.innerHTML = `<strong>&#x26A1; DEDUPLICATION DETECTED!</strong> ${vLabel}<br/>Content already exists in storage pool! <strong>0 new physical chunks</strong> written to disk. Existing SHA-256 blocks reused &amp; RefCount incremented.`;
           } else {
             alertBox.className = 'alert-box alert-new';
-            alertBox.innerHTML = `<strong>&#x2705; Successfully uploaded!</strong> ${vLabel}<br/>Partitioned via FastCDC &amp; stored on disk.<br/><span class="mono">SHA-256: ${json.sha256.slice(0, 36)}...</span>`;
+            alertBox.innerHTML = `<strong>&#x2705; Encrypted &amp; uploaded!</strong> ${vLabel}<br/>Partitioned via FastCDC &amp; sealed with AES-256-GCM convergent encryption.<br/><span class="mono">SHA-256: ${json.sha256.slice(0, 36)}...</span>`;
           }
 
           await loadStats();
