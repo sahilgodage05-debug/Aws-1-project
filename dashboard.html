@@ -615,6 +615,63 @@
 
     .actions-cell { display: flex; gap: 6px; flex-wrap: nowrap; }
     .aws-section { margin-bottom: 20px; }
+    .ver-badge {
+      display: inline-block;
+      margin-left: 6px;
+      padding: 2px 7px;
+      font-size: 11px;
+      font-weight: 700;
+      border-radius: 10px;
+      background: #e8f4fd;
+      color: #0972d3;
+      border: 1px solid #b6d8f8;
+      font-family: monospace;
+    }
+    .ver-active-tag {
+      display: inline-block;
+      padding: 2px 8px;
+      font-size: 11px;
+      font-weight: 700;
+      border-radius: 10px;
+      background: #e6f4ea;
+      color: #137333;
+      border: 1px solid #a8dab5;
+    }
+    .modal-backdrop {
+      position: fixed;
+      inset: 0;
+      background: rgba(15, 23, 42, 0.55);
+      display: none;
+      align-items: center;
+      justify-content: center;
+      z-index: 9999;
+      padding: 16px;
+    }
+    .modal-backdrop.open { display: flex; }
+    .modal-card {
+      background: #ffffff;
+      border-radius: 10px;
+      width: 100%;
+      max-width: 820px;
+      max-height: 85vh;
+      display: flex;
+      flex-direction: column;
+      box-shadow: 0 20px 50px rgba(0, 0, 0, 0.25);
+      border: 1px solid #d5dbdb;
+      overflow: hidden;
+    }
+    .modal-header {
+      display: flex;
+      justify-content: space-between;
+      align-items: center;
+      padding: 14px 20px;
+      background: #232f3e;
+      color: #ffffff;
+    }
+    .modal-body {
+      padding: 18px 20px;
+      overflow-y: auto;
+    }
   </style>
 </head>
 <body>
@@ -921,12 +978,19 @@
       tbody.innerHTML = '';
       json.objects.forEach(obj => {
         const tr = document.createElement('tr');
+        const vCount = obj.version_count || 1;
+        const activeVer = obj.active_version || 1;
         tr.innerHTML = `
-          <td class="mono">${escapeHtml(obj.key)}</td>
+          <td class="mono">${escapeHtml(obj.key)} <span class="ver-badge" title="Active Version / Total Versions">v${activeVer}${vCount > 1 ? ` (${vCount})` : ''}</span></td>
           <td>${escapeHtml(obj.size)}</td>
           <td class="actions-cell"></td>
         `;
         const cell = tr.querySelector('.actions-cell');
+
+        const verBtn = document.createElement('button');
+        verBtn.className = 'btn btn-aws-secondary btn-sm';
+        verBtn.textContent = `Versions (${vCount})`;
+        verBtn.onclick = () => openVersionsModal(bucket, obj.key);
 
         const verifyBtn = document.createElement('button');
         verifyBtn.className = 'btn btn-blue-outline btn-sm';
@@ -943,6 +1007,7 @@
         delBtn.textContent = 'Delete + GC';
         delBtn.onclick = () => deleteObject(bucket, obj.key);
 
+        cell.appendChild(verBtn);
         cell.appendChild(verifyBtn);
         cell.appendChild(dlLink);
         cell.appendChild(delBtn);
@@ -1017,15 +1082,17 @@
           const json = await res.json();
           logToConsole(`C11 PUT -> ${bucket}/${key}`, json.log || json.error);
 
+          const vInfo = json.version_info;
+          const vLabel = vInfo ? `Saved as <strong>v${vInfo.version}</strong> (${vInfo.reused_chunks}/${vInfo.total_chunks} chunks reused, <strong>${vInfo.dedup_pct}% deduped</strong>).` : '';
           if (!json.ok) {
             alertBox.className = 'alert-box alert-err';
             alertBox.textContent = 'Upload failed: ' + (json.error || json.log);
           } else if (json.is_deduplicated) {
             alertBox.className = 'alert-box alert-dedup';
-            alertBox.innerHTML = `<strong>&#x26A1; DEDUPLICATION DETECTED!</strong><br/>Content already exists in storage pool! <strong>0 new physical chunks</strong> written to disk. Existing SHA-256 blocks reused &amp; RefCount incremented.`;
+            alertBox.innerHTML = `<strong>&#x26A1; DEDUPLICATION DETECTED!</strong> ${vLabel}<br/>Content already exists in storage pool! <strong>0 new physical chunks</strong> written to disk. Existing SHA-256 blocks reused &amp; RefCount incremented.`;
           } else {
             alertBox.className = 'alert-box alert-new';
-            alertBox.innerHTML = `<strong>&#x2705; Successfully uploaded new unique data!</strong><br/>Partitioned via FastCDC &amp; stored on disk.<br/><span class="mono">SHA-256: ${json.sha256.slice(0, 36)}...</span>`;
+            alertBox.innerHTML = `<strong>&#x2705; Successfully uploaded!</strong> ${vLabel}<br/>Partitioned via FastCDC &amp; stored on disk.<br/><span class="mono">SHA-256: ${json.sha256.slice(0, 36)}...</span>`;
           }
 
           await loadStats();
@@ -1100,6 +1167,78 @@
       await loadTree();
     }
 
+    async function openVersionsModal(bucket, key) {
+      const modal = document.getElementById('versionsModal');
+      const title = document.getElementById('versionsModalTitle');
+      const tbody = document.getElementById('versionsTableBody');
+      title.textContent = `Time-Travel Version History — ${bucket}/${key}`;
+      tbody.innerHTML = '<tr><td colspan="6" style="color:#545b64;">Loading version history...</td></tr>';
+      modal.classList.add('open');
+
+      try {
+        const res = await fetch(`/api/versions?bucket=${encodeURIComponent(bucket)}&key=${encodeURIComponent(key)}`);
+        const json = await res.json();
+        if (!json.ok || !json.data || !json.data.versions.length) {
+          tbody.innerHTML = '<tr><td colspan="6" style="color:#545b64;">No version history available.</td></tr>';
+          return;
+        }
+        const activeVer = json.data.active_version;
+        const versions = [...json.data.versions].reverse();
+        tbody.innerHTML = '';
+        versions.forEach(v => {
+          const isActive = v.version === activeVer;
+          const tr = document.createElement('tr');
+          tr.innerHTML = `
+            <td class="mono"><strong>v${v.version}</strong> ${isActive ? '<span class="ver-active-tag">ACTIVE</span>' : ''}</td>
+            <td class="mono" style="font-size:12px;">${escapeHtml(v.timestamp)}</td>
+            <td>${formatBytes(v.size)}</td>
+            <td style="font-size:12px;">${v.reused_chunks}/${v.total_chunks} reused (<strong>${v.dedup_pct}%</strong>)</td>
+            <td class="mono" style="font-size:11px;color:#545b64;">${escapeHtml((v.sha256 || '').slice(0, 14))}...</td>
+            <td class="actions-cell"></td>
+          `;
+          const cell = tr.querySelector('.actions-cell');
+          const dl = document.createElement('a');
+          dl.className = 'btn btn-aws-secondary btn-sm';
+          dl.textContent = `Download v${v.version}`;
+          dl.href = `/api/download?bucket=${encodeURIComponent(bucket)}&key=${encodeURIComponent(key)}&version=${v.version}`;
+          cell.appendChild(dl);
+
+          if (!isActive) {
+            const rb = document.createElement('button');
+            rb.className = 'btn btn-aws-orange btn-sm';
+            rb.textContent = `Rollback to v${v.version}`;
+            rb.onclick = () => rollbackVersion(bucket, key, v.version);
+            cell.appendChild(rb);
+          }
+          tbody.appendChild(tr);
+        });
+      } catch (e) {
+        tbody.innerHTML = `<tr><td colspan="6" style="color:#d91515;">Error: ${escapeHtml(e)}</td></tr>`;
+      }
+    }
+
+    function closeVersionsModal() {
+      document.getElementById('versionsModal').classList.remove('open');
+    }
+
+    async function rollbackVersion(bucket, key, version) {
+      if (!confirm(`Rollback '${bucket}/${key}' to v${version}? (Zero extra storage used)`)) return;
+      const res = await fetch('/api/rollback', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ bucket, key, version })
+      });
+      const json = await res.json();
+      logToConsole(`TIME-TRAVEL ROLLBACK -> ${bucket}/${key} (v${version})`, json.log || json.error);
+      if (json.ok) {
+        await openVersionsModal(bucket, key);
+        await loadStats();
+        await loadTree();
+      } else {
+        alert('Rollback failed: ' + (json.error || 'Unknown error'));
+      }
+    }
+
     async function refreshAll() {
       await loadStats();
       await loadTree();
@@ -1108,5 +1247,33 @@
 
     refreshAll();
   </script>
+
+  <!-- TIME-TRAVEL VERSION HISTORY MODAL -->
+  <div id="versionsModal" class="modal-backdrop" onclick="if (event.target === this) closeVersionsModal()">
+    <div class="modal-card">
+      <div class="modal-header">
+        <strong id="versionsModalTitle">Time-Travel Version History</strong>
+        <button class="btn btn-aws-secondary btn-sm" onclick="closeVersionsModal()">Close &#x2715;</button>
+      </div>
+      <div class="modal-body">
+        <p style="margin-top:0;font-size:13px;color:#545b64;">
+          Every upload to the same object key creates an immutable snapshot (<strong>v1, v2, v3...</strong>) while deduplicating unchanged FastCDC chunks. Rollback restores any prior version in 1 click with zero extra storage.
+        </p>
+        <table style="width:100%;border-collapse:collapse;font-size:13px;">
+          <thead>
+            <tr style="border-bottom:2px solid #eaeded;text-align:left;">
+              <th style="padding:8px 6px;">Version</th>
+              <th style="padding:8px 6px;">Timestamp</th>
+              <th style="padding:8px 6px;">Size</th>
+              <th style="padding:8px 6px;">Dedup Efficiency</th>
+              <th style="padding:8px 6px;">SHA-256</th>
+              <th style="padding:8px 6px;">Actions</th>
+            </tr>
+          </thead>
+          <tbody id="versionsTableBody"></tbody>
+        </table>
+      </div>
+    </div>
+  </div>
 </body>
 </html>

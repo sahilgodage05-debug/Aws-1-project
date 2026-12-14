@@ -8,6 +8,9 @@ import os
 import re
 import sys
 import json
+import time
+import shutil
+import struct
 import base64
 import hashlib
 import tempfile
@@ -18,6 +21,7 @@ from http.server import ThreadingHTTPServer, BaseHTTPRequestHandler
 import aws_sync
 
 ROOT_DIR = os.path.dirname(os.path.abspath(__file__))
+STORAGE_ROOT = os.getenv("HELIX_ROOT", os.path.join(ROOT_DIR, "storage_root"))
 _BIN_NAME = "helixvault.exe" if os.name == "nt" else "helixvault"
 EXE_PATH = os.path.join(ROOT_DIR, _BIN_NAME)
 if not os.path.exists(EXE_PATH):
@@ -104,12 +108,186 @@ def list_objects_in_bucket(bucket):
                 break
             parts = re.split(r"\s{2,}", stripped)
             if len(parts) >= 2:
+                key = parts[0].strip()
+                vmeta = get_version_meta(bucket, key)
                 objects.append({
-                    "key": parts[0].strip(),
+                    "key": key,
                     "size": parts[1].strip(),
                     "type": parts[2].strip() if len(parts) > 2 else "application/octet-stream",
+                    "version_count": len(vmeta.get("versions", [])),
+                    "active_version": vmeta.get("active_version", 1),
                 })
     return objects
+
+
+MANIFEST_HEADER_FMT = "<IIQQqqI512s128s8s"
+MANIFEST_HEADER_SIZE = struct.calcsize(MANIFEST_HEADER_FMT)
+MANIFEST_ENTRY_FMT = "<65sQI8s"
+MANIFEST_ENTRY_SIZE = struct.calcsize(MANIFEST_ENTRY_FMT)
+
+
+def _safe_key_id(key):
+    return base64.urlsafe_b64encode(key.encode("utf-8")).decode("ascii").rstrip("=")
+
+
+def get_active_manifest_path(bucket, key):
+    rel_parts = [p for p in key.replace("\\", "/").split("/") if p]
+    return os.path.join(STORAGE_ROOT, "buckets", bucket, *rel_parts) + ".manifest"
+
+
+def get_version_dir(bucket, key):
+    return os.path.join(STORAGE_ROOT, "versions", bucket, _safe_key_id(key))
+
+
+def parse_manifest_file(manifest_path):
+    """Parse binary C11 .manifest file into header dict and chunk entry list."""
+    with open(manifest_path, "rb") as f:
+        hdr_bytes = f.read(MANIFEST_HEADER_SIZE)
+        if len(hdr_bytes) < MANIFEST_HEADER_SIZE:
+            raise ValueError("Corrupt manifest header")
+        magic, ver, obj_size, num_chunks, created_at, modified_at, crc32, raw_key, raw_ct, _ = struct.unpack(
+            MANIFEST_HEADER_FMT, hdr_bytes
+        )
+        entries = []
+        for _ in range(num_chunks):
+            eb = f.read(MANIFEST_ENTRY_SIZE)
+            if len(eb) < MANIFEST_ENTRY_SIZE:
+                raise ValueError("Truncated manifest entry")
+            raw_hex, offset, size, _ = struct.unpack(MANIFEST_ENTRY_FMT, eb)
+            chunk_hex = raw_hex.split(b"\x00", 1)[0].decode("ascii")
+            entries.append({"hex": chunk_hex, "offset": offset, "size": size})
+    return {
+        "magic": magic,
+        "version": ver,
+        "object_size": obj_size,
+        "num_chunks": num_chunks,
+        "created_at": created_at,
+        "modified_at": modified_at,
+        "entries": entries,
+    }
+
+
+def reassemble_from_manifest(manifest_path):
+    """Reassemble original file bytes from a manifest and compute SHA-256."""
+    parsed = parse_manifest_file(manifest_path)
+    out = bytearray()
+    for entry in parsed["entries"]:
+        h = entry["hex"]
+        cpath = os.path.join(STORAGE_ROOT, "chunks", h[:2], h)
+        if not os.path.exists(cpath):
+            raise FileNotFoundError(f"Missing physical chunk {h[:12]}... for version restore")
+        with open(cpath, "rb") as cf:
+            out.extend(cf.read())
+    data = bytes(out)
+    return data, hashlib.sha256(data).hexdigest()
+
+
+def snapshot_existing_chunks():
+    """Return set of all chunk hex IDs currently in storage_root/chunks."""
+    chunks_dir = os.path.join(STORAGE_ROOT, "chunks")
+    existing = set()
+    if not os.path.isdir(chunks_dir):
+        return existing
+    for sub in os.listdir(chunks_dir):
+        sub_path = os.path.join(chunks_dir, sub)
+        if os.path.isdir(sub_path) and len(sub) == 2:
+            for fname in os.listdir(sub_path):
+                if len(fname) == 64:
+                    existing.add(fname)
+    return existing
+
+
+def get_version_meta(bucket, key, seed_if_missing=True):
+    """Load version metadata for (bucket, key), seeding v1 if an unversioned manifest exists."""
+    vdir = get_version_dir(bucket, key)
+    meta_path = os.path.join(vdir, "meta.json")
+    if os.path.exists(meta_path):
+        try:
+            with open(meta_path, "r", encoding="utf-8") as f:
+                return json.load(f)
+        except Exception:
+            pass
+
+    active_manifest = get_active_manifest_path(bucket, key)
+    if seed_if_missing and os.path.exists(active_manifest):
+        try:
+            parsed = parse_manifest_file(active_manifest)
+            data, sha = reassemble_from_manifest(active_manifest)
+            os.makedirs(vdir, exist_ok=True)
+            v1_path = os.path.join(vdir, "v1.manifest")
+            shutil.copy2(active_manifest, v1_path)
+            meta = {
+                "bucket": bucket,
+                "key": key,
+                "active_version": 1,
+                "versions": [
+                    {
+                        "version": 1,
+                        "timestamp": time.strftime("%Y-%m-%d %H:%M:%S", time.localtime(parsed["created_at"] or time.time())),
+                        "size": len(data),
+                        "sha256": sha,
+                        "total_chunks": parsed["num_chunks"],
+                        "new_chunks": parsed["num_chunks"],
+                        "reused_chunks": 0,
+                        "dedup_pct": 0.0,
+                        "manifest_file": "v1.manifest",
+                        "note": "Initial upload",
+                    }
+                ],
+            }
+            save_version_meta(bucket, key, meta)
+            return meta
+        except Exception:
+            pass
+
+    return {"bucket": bucket, "key": key, "active_version": 0, "versions": []}
+
+
+def save_version_meta(bucket, key, meta):
+    vdir = get_version_dir(bucket, key)
+    os.makedirs(vdir, exist_ok=True)
+    meta_path = os.path.join(vdir, "meta.json")
+    with open(meta_path, "w", encoding="utf-8") as f:
+        json.dump(meta, f, indent=2)
+
+
+def record_new_version(bucket, key, pre_chunks, sha256_hex, file_size, is_dedup):
+    """Snapshot the newly written manifest as the next version (v1, v2, v3...)."""
+    active_manifest = get_active_manifest_path(bucket, key)
+    if not os.path.exists(active_manifest):
+        return None
+    meta = get_version_meta(bucket, key, seed_if_missing=False)
+    parsed = parse_manifest_file(active_manifest)
+    entries = parsed["entries"]
+    unique_in_file = {e["hex"] for e in entries}
+    new_chunks = sum(1 for h in unique_in_file if h not in pre_chunks)
+    reused_chunks = max(0, len(entries) - new_chunks)
+    dedup_pct = round((reused_chunks / len(entries)) * 100.0, 1) if entries else 0.0
+
+    next_ver = (max((v["version"] for v in meta["versions"]), default=0)) + 1
+    vdir = get_version_dir(bucket, key)
+    os.makedirs(vdir, exist_ok=True)
+    v_filename = f"v{next_ver}.manifest"
+    shutil.copy2(active_manifest, os.path.join(vdir, v_filename))
+
+    note = "Initial upload" if next_ver == 1 else (
+        "100% deduplicated" if new_chunks == 0 else f"Delta update (+{new_chunks} new chunk(s))"
+    )
+    meta["versions"].append({
+        "version": next_ver,
+        "timestamp": time.strftime("%Y-%m-%d %H:%M:%S"),
+        "size": file_size,
+        "sha256": sha256_hex,
+        "total_chunks": len(entries),
+        "new_chunks": new_chunks,
+        "reused_chunks": reused_chunks,
+        "dedup_pct": dedup_pct,
+        "manifest_file": v_filename,
+        "note": note,
+    })
+    meta["active_version"] = next_ver
+    save_version_meta(bucket, key, meta)
+    return meta["versions"][-1]
 
 
 class HelixHandler(BaseHTTPRequestHandler):
@@ -223,25 +401,48 @@ class HelixHandler(BaseHTTPRequestHandler):
                 self.send_json({"ok": False, "error": str(e)}, 500)
             return
 
-        if path == "/api/download":
+        if path == "/api/versions":
             bucket = qs.get("bucket", [""])[0]
             key = qs.get("key", [""])[0]
             if not bucket or not key:
                 self.send_json({"ok": False, "error": "Missing bucket or key"}, 400)
                 return
             try:
-                tmp_fd, tmp_path = tempfile.mkstemp(prefix="helix_dl_")
-                os.close(tmp_fd)
-                out, err, rc = run_helix(["get", bucket, key, tmp_path])
-                if rc != 0 or not os.path.exists(tmp_path):
-                    self.send_json({"ok": False, "error": out + err}, 500)
-                    return
-                with open(tmp_path, "rb") as f:
-                    file_bytes = f.read()
-                os.remove(tmp_path)
+                meta = get_version_meta(bucket, key, seed_if_missing=False)
+                self.send_json({"ok": True, "data": meta})
+            except Exception as e:
+                self.send_json({"ok": False, "error": str(e)}, 500)
+            return
 
-                sha256_hex = hashlib.sha256(file_bytes).hexdigest()
+        if path == "/api/download":
+            bucket = qs.get("bucket", [""])[0]
+            key = qs.get("key", [""])[0]
+            version_str = qs.get("version", [""])[0].strip()
+            if not bucket or not key:
+                self.send_json({"ok": False, "error": "Missing bucket or key"}, 400)
+                return
+            try:
                 filename = os.path.basename(key)
+                if version_str:
+                    v_num = int(version_str)
+                    v_manifest = os.path.join(get_version_dir(bucket, key), f"v{v_num}.manifest")
+                    if not os.path.exists(v_manifest):
+                        self.send_json({"ok": False, "error": f"Version v{v_num} not found"}, 404)
+                        return
+                    file_bytes, sha256_hex = reassemble_from_manifest(v_manifest)
+                    filename = f"v{v_num}_{filename}"
+                else:
+                    tmp_fd, tmp_path = tempfile.mkstemp(prefix="helix_dl_")
+                    os.close(tmp_fd)
+                    out, err, rc = run_helix(["get", bucket, key, tmp_path])
+                    if rc != 0 or not os.path.exists(tmp_path):
+                        self.send_json({"ok": False, "error": out + err}, 500)
+                        return
+                    with open(tmp_path, "rb") as f:
+                        file_bytes = f.read()
+                    os.remove(tmp_path)
+                    sha256_hex = hashlib.sha256(file_bytes).hexdigest()
+
                 self.send_response(200)
                 self.send_header("Content-Type", "application/octet-stream")
                 self.send_header("Content-Disposition", f'attachment; filename="{filename}"')
@@ -305,6 +506,9 @@ class HelixHandler(BaseHTTPRequestHandler):
                     return
 
                 orig_sha = hashlib.sha256(raw_bytes).hexdigest()
+                # Preserve existing v1 manifest if object was created before versioning
+                get_version_meta(bucket, key)
+                pre_chunks = snapshot_existing_chunks()
 
                 tmp_fd, tmp_path = tempfile.mkstemp(prefix="helix_up_")
                 with os.fdopen(tmp_fd, "wb") as f:
@@ -316,13 +520,53 @@ class HelixHandler(BaseHTTPRequestHandler):
 
                 combined = (out + "\n" + err).strip()
                 is_dedup = "[DEDUPLICATION DETECTED!]" in combined
+                version_info = None
+                if rc == 0:
+                    version_info = record_new_version(bucket, key, pre_chunks, orig_sha, len(raw_bytes), is_dedup)
 
                 self.send_json({
                     "ok": rc == 0,
                     "is_deduplicated": is_dedup,
                     "file_size": len(raw_bytes),
                     "sha256": orig_sha,
+                    "version_info": version_info,
                     "log": combined,
+                })
+            except Exception as e:
+                self.send_json({"ok": False, "error": str(e)}, 500)
+            return
+
+        if path == "/api/rollback":
+            try:
+                body = self.read_json_body()
+                bucket = body.get("bucket", "").strip()
+                key = body.get("key", "").strip()
+                target_ver = int(body.get("version", 0))
+                if not bucket or not key or target_ver <= 0:
+                    self.send_json({"ok": False, "error": "Bucket, key, and valid version required"}, 400)
+                    return
+
+                v_manifest = os.path.join(get_version_dir(bucket, key), f"v{target_ver}.manifest")
+                if not os.path.exists(v_manifest):
+                    self.send_json({"ok": False, "error": f"Version v{target_ver} manifest not found"}, 404)
+                    return
+
+                # Verify all chunks exist and reassemble for integrity check
+                data, sha = reassemble_from_manifest(v_manifest)
+                active_manifest = get_active_manifest_path(bucket, key)
+                os.makedirs(os.path.dirname(active_manifest), exist_ok=True)
+                shutil.copy2(v_manifest, active_manifest)
+
+                meta = get_version_meta(bucket, key, seed_if_missing=False)
+                meta["active_version"] = target_ver
+                save_version_meta(bucket, key, meta)
+
+                self.send_json({
+                    "ok": True,
+                    "active_version": target_ver,
+                    "size": len(data),
+                    "sha256": sha,
+                    "log": f"[TIME-TRAVEL ROLLBACK] Restored '{bucket}/{key}' to v{target_ver} ({len(data)} bytes, SHA-256: {sha[:16]}...) with 0 extra chunks written!",
                 })
             except Exception as e:
                 self.send_json({"ok": False, "error": str(e)}, 500)
@@ -339,6 +583,9 @@ class HelixHandler(BaseHTTPRequestHandler):
 
                 out1, err1, rc1 = run_helix(["del", bucket, key])
                 out2, err2, rc2 = run_helix(["gc"])
+                vdir = get_version_dir(bucket, key)
+                if rc1 == 0 and os.path.isdir(vdir):
+                    shutil.rmtree(vdir, ignore_errors=True)
                 combined = (out1 + err1 + "\n" + out2 + err2).strip()
                 self.send_json({
                     "ok": rc1 == 0,
