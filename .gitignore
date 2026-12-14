@@ -2,12 +2,19 @@
 aws_config.json
 *.pem
 *.key
+.helix_master.key
 .env
+.env.*
 
 # Local Storage Root (Chunks, Manifests, Database)
 storage_root/
+*.manifest
+*.tmp
 
 # Compiled Binaries & Objects
+helixvault
+build/
+build_msvc/
 *.exe
 *.o
 *.obj
@@ -15,6 +22,10 @@ storage_root/
 *.dll
 *.so
 *.dylib
+*.pdb
+*.ilk
+*.exp
+*.lib
 
 # Temporary & Backup files
 main_old_backup.c

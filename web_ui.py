@@ -164,6 +164,8 @@ class HelixHandler(BaseHTTPRequestHandler):
                 stats["buckets"] = buckets
                 stats["aws_bucket"] = config.get("s3_bucket_name", "Not Configured")
                 stats["aws_region"] = config.get("region_name", "ap-southeast-2")
+                stats["encryption_mode"] = "Zero-Knowledge Convergent AES-256-GCM"
+                stats["kms_provider"] = os.getenv("HELIX_KMS_PROVIDER", "local")
                 self.send_json({"ok": True, "data": stats})
             except Exception as e:
                 self.send_json({"ok": False, "error": str(e)}, 500)
@@ -234,6 +236,8 @@ class HelixHandler(BaseHTTPRequestHandler):
                 os.close(tmp_fd)
                 out, err, rc = run_helix(["get", bucket, key, tmp_path])
                 if rc != 0 or not os.path.exists(tmp_path):
+                    if os.path.exists(tmp_path):
+                        os.remove(tmp_path)
                     self.send_json({"ok": False, "error": out + err}, 500)
                     return
                 with open(tmp_path, "rb") as f:

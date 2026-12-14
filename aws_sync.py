@@ -224,10 +224,12 @@ def sync_to_aws(config=None, filter_local_bucket=None):
         return False
 
     print("\n=================================================================")
-    print("           AWS S3 HYBRID CLOUD DEDUPLICATION SYNC                ")
+    print("       AWS S3 ZERO-KNOWLEDGE ENCRYPTED DEDUPLICATION SYNC        ")
     print("=================================================================")
     print(f" Target Cloud Bucket : s3://{s3_bucket}/")
     print(f" Local Storage Root  : {STORAGE_ROOT}")
+    print(f" Encryption Plane    : AES-256-GCM Convergent Chunks + HLXE Manifests")
+    print(f" KMS Provider        : {os.getenv('HELIX_KMS_PROVIDER', 'local')}")
     if filter_local_bucket:
         print(f" Filter Local Bucket : {filter_local_bucket}")
     print("-----------------------------------------------------------------")

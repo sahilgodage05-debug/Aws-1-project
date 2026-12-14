@@ -32,6 +32,7 @@
 #include "arena.h"
 #include "chunker.h"
 #include "tree.h"
+#include "crypto.h"
 
 #ifdef __cplusplus
 extern "C" {
@@ -80,12 +81,13 @@ typedef struct ObjectInfo {
  * A single Store instance governs all buckets and the shared chunk pool.
  */
 typedef struct Store {
-    char         root[1024];     /**< Absolute root directory path. */
-    char         buckets_dir[1024]; /**< root/buckets/ path. */
-    StoragePool *pool;           /**< Shared physical chunk pool. */
-    HashTable   *bucket_cache;   /**< In-memory BucketMeta cache (name→meta). */
-    Arena       *meta_arena;     /**< Arena for metadata allocations. */
-    CdcConfig    cdc_cfg;        /**< CDC parameters for PUT operations. */
+    char              root[1024];     /**< Absolute root directory path. */
+    char              buckets_dir[1024]; /**< root/buckets/ path. */
+    StoragePool      *pool;           /**< Shared physical chunk pool. */
+    HashTable        *bucket_cache;   /**< In-memory BucketMeta cache (name→meta). */
+    Arena            *meta_arena;     /**< Arena for metadata allocations. */
+    CdcConfig         cdc_cfg;        /**< CDC parameters for PUT operations. */
+    HelixMasterKeyCtx master_key;     /**< Tenant/org master key context for manifests. */
 } Store;
 
 /**
